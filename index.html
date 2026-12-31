@@ -109,11 +109,11 @@
 <body>
   <header>
     <h1>NexoAudio Local</h1>
-    <p id="statusText">Listo para conectar a tu Laptop</p>
+    <p id="statusText">Listo para conectar a tu PC</p>
     <div class="ip-field" id="ipField" hidden>
       <div class="ip-row">
-        <input id="serverIp" type="text" inputmode="decimal" placeholder="IP de tu laptop (ej. 192.168.1.20)" autocomplete="off" autocapitalize="off" spellcheck="false" />
-        <button id="scanBtn" type="button" title="Buscar laptop en la red">🔍</button>
+        <input id="serverIp" type="text" inputmode="decimal" placeholder="IP de tu PC (ej. 192.168.1.20)" autocomplete="off" autocapitalize="off" spellcheck="false" />
+        <button id="scanBtn" type="button" title="Buscar PC en la red">🔍</button>
       </div>
       <small>Se busca automáticamente o escríbela según la consola de tu PC</small>
     </div>
@@ -141,10 +141,10 @@
     </div>
   </div>
 
-  <!-- AudioWorklet con jitter buffer adaptativo anti-cortes -->
+  <!-- AudioWorklet con jitter buffer adaptativo y manejo de silencio real de la PC -->
   <script type="text/js-worklet" id="relay-worklet">
     const CAP = 1 << 17, MASK = CAP - 1;   // ring buffer: 131072 frames por canal (~2.7 s a 48 kHz)
-    const MIC_CHUNK = 960;                 // ~20 ms por paquete de micrófono (mitad de sobrecarga Wi-Fi/IPC)
+    const MIC_CHUNK = 960;                 // ~20 ms por paquete de micrófono
 
     class RelayProcessor extends AudioWorkletProcessor {
       constructor() {
@@ -187,6 +187,17 @@
             this.ci = 0;
           } else if (m.type === "flush") {
             this.reset();
+          } else if (m.type === "pc_pause") {
+            // La PC dejó de emitir audio (silencio): no contar como corte de Wi-Fi
+            this.pausedBySource = true;
+            // Si quedó un sonido corto (< target) esperando en el buffer, reprodúcelo ahora
+            if (!this.playing && (this.w - this.rp) > 2) {
+              this.playing = true;
+              this.fadeL = this.lastL;
+              this.fadeR = this.lastR;
+              this.g = 0;
+              this.fs = this.w - this.rp;
+            }
           } else if (m.type === "pcm") {
             this.write(new Int16Array(m.buf));
           }
@@ -208,12 +219,14 @@
         this.fadeL = 0;
         this.fadeR = 0;
         this.playing = false;
+        this.pausedBySource = true;
         this.stableSamples = 0;
       }
 
       write(s) {
         const ch = this.ch, n = (s.length / ch) | 0;
         if (n <= 0) return;
+        this.pausedBySource = false;
         for (let i = 0; i < n; i++) {
           const o = i * ch, j = (this.w + i) & MASK;
           let l = s[o], r = ch > 1 ? s[o + 1] : l;
@@ -227,7 +240,6 @@
         }
         this.w += n;
 
-        // Si el retraso acumulado excede el límite seguro, salta al colchón con crossfade suave
         const maxLag = Math.min(CAP - 4096, Math.max(this.target * 3, Math.round(this.inRate * 0.45)));
         if (this.w - this.rp > maxLag) {
           this.fadeL = this.lastL;
@@ -265,10 +277,9 @@
           this.fs = fill;
         }
 
-        if (this.playing) {
+        if (this.playing && !this.pausedBySource) {
           this.fs += (fill - this.fs) * 0.0025;
           this.stableSamples += oL.length;
-          // Tras 12 segundos sin cortes, reduce gradualmente el colchón hacia baseMs
           if (this.stableSamples >= sampleRate * 12) {
             this.stableSamples = 0;
             if (this.curMs > this.baseMs) {
@@ -278,7 +289,7 @@
           }
         }
 
-        const diff = this.fs - this.target;
+        const diff = this.pausedBySource ? 0 : (this.fs - this.target);
         const adj = Math.abs(diff) < this.target * 0.25
           ? 0
           : Math.max(-0.005, Math.min(0.005, diff / (this.target * 65)));
@@ -303,13 +314,15 @@
             this.dk = 1;
           } else {
             if (this.playing) {
-              // Ocurrió un corte por jitter de red: amplía automáticamente el buffer para estabilizar este celular
               this.playing = false;
-              this.underruns++;
-              this.stableSamples = 0;
-              if (this.curMs < this.maxMs) {
-                this.curMs = Math.min(this.maxMs, this.curMs + 30);
-                this.updateTarget();
+              if (!this.pausedBySource) {
+                // Corte real por jitter de Wi-Fi: amplía buffer automáticamente
+                this.underruns++;
+                this.stableSamples = 0;
+                if (this.curMs < this.maxMs) {
+                  this.curMs = Math.min(this.maxMs, this.curMs + 25);
+                  this.updateTarget();
+                }
               }
             }
             l = this.lastL * this.dk;
@@ -352,11 +365,14 @@
       window.Capacitor ||
       window.NexoNative ||
       location.protocol === "file:" ||
-      location.hostname === "localhost" ||
-      location.hostname === "127.0.0.1"
+      (location.protocol === "http:" && (location.hostname === "localhost" || location.hostname === "127.0.0.1") && !location.port)
     );
 
     let ws = null, audioCtx = null, micStream = null, micSource = null, node = null, wakeLock = null;
+    let connectTimer = null;
+    let scanController = null;
+    let scanSeq = 0;
+    let failedQuickRetries = 0;
     let state = "idle";
     let speakerEnabled = true;
     let micEnabled = true;
@@ -429,7 +445,9 @@
 
     const unlockAudioOnTouch = () => {
       if (audioCtx && audioCtx.state === "suspended") {
-        audioCtx.resume().catch(() => {});
+        audioCtx.resume().then(() => {
+          if (state === "connected") statusText.textContent = connectedText();
+        }).catch(() => {});
       }
       if (state === "connected" && micEnabled && !micStream && !micIssue) {
         attachMicrophone();
@@ -455,19 +473,46 @@
       if (text) statusText.textContent = text;
     }
 
-    async function checkServerIp(ip, timeoutMs = 750) {
+    function cancelDiscovery() {
+      scanSeq++;
+      if (scanController) {
+        try { scanController.abort(); } catch (e) {}
+        scanController = null;
+      }
+      scanning = false;
+      scanBtn.disabled = state !== "idle";
+    }
+
+    ipInput.addEventListener("input", () => {
+      if (scanning) cancelDiscovery();
+    });
+
+    function parseHostAndPort(value) {
+      const cleaned = (value || "").trim().replace(/^[a-z]+:\/\//i, "").replace(/\/.*$/, "");
+      const m = cleaned.match(/^([\w.-]+)(?::(\d{1,5}))?$/);
+      if (!m) return null;
+      const port = m[2] ? Number(m[2]) : APP_PORT;
+      if (!port || port < 1 || port > 65535) return null;
+      return { host: m[1], port, customPort: Boolean(m[2]) };
+    }
+
+    async function checkServerIp(ip, port = APP_PORT, timeoutMs = 550, parentSignal = null) {
+      if (parentSignal && parentSignal.aborted) throw new Error("aborted");
       const ctrl = new AbortController();
+      const onParentAbort = () => ctrl.abort();
+      if (parentSignal) parentSignal.addEventListener("abort", onParentAbort, { once: true });
       const t = setTimeout(() => ctrl.abort(), timeoutMs);
       try {
-        const r = await fetch(`http://${ip}:${APP_PORT}/ping`, {
+        const r = await fetch(`http://${ip}:${port}/ping`, {
           signal: ctrl.signal,
           cache: "no-store",
           mode: "cors"
         });
         const data = await r.json();
-        if (data && data.app === "nexoaudio") return ip;
+        if (data && data.app === "nexoaudio") return port === APP_PORT ? ip : `${ip}:${port}`;
       } catch (e) {} finally {
         clearTimeout(t);
+        if (parentSignal) parentSignal.removeEventListener("abort", onParentAbort);
       }
       throw new Error("no_match");
     }
@@ -484,7 +529,7 @@
         await new Promise((resolve) => {
           let done = false;
           const finish = () => { if (!done) { done = true; resolve(); } };
-          setTimeout(finish, 500);
+          setTimeout(finish, 450);
           try {
             const pc = new RTCPeerConnection({ iceServers: [] });
             pc.createDataChannel("");
@@ -506,30 +551,40 @@
       return [...prefixes];
     }
 
-    async function scanIpList(ips, concurrency = 16, timeoutMs = 700) {
-      if (!ips.length) return null;
+    async function scanTargets(targets, concurrency = 24, timeoutMs = 500, signal = null) {
+      if (!targets.length) return null;
       return new Promise((resolve) => {
-        let idx = 0, active = 0, found = null;
+        let idx = 0, active = 0, found = null, finished = false;
+        const done = (val) => {
+          if (!finished) {
+            finished = true;
+            resolve(val);
+          }
+        };
+        if (signal) {
+          if (signal.aborted) { done(null); return; }
+          signal.addEventListener("abort", () => done(null), { once: true });
+        }
         function next() {
-          if (found || state !== "idle") {
-            if (active === 0) resolve(found);
+          if (finished || found || state !== "idle" || (signal && signal.aborted)) {
+            if (active === 0) done(found);
             return;
           }
-          while (active < concurrency && idx < ips.length && !found && state === "idle") {
-            const ip = ips[idx++];
+          while (active < concurrency && idx < targets.length && !found && !finished && state === "idle") {
+            const item = targets[idx++];
             active++;
-            checkServerIp(ip, timeoutMs)
+            checkServerIp(item.ip, item.port, timeoutMs, signal)
               .then((res) => {
                 if (!found) {
                   found = res;
-                  resolve(res);
+                  done(res);
                 }
               })
               .catch(() => {})
               .finally(() => {
                 active--;
-                if (!found && idx >= ips.length && active === 0) resolve(null);
-                else if (!found) next();
+                if (!finished && !found && idx >= targets.length && active === 0) done(null);
+                else if (!finished && !found) next();
               });
           }
         }
@@ -537,97 +592,157 @@
       });
     }
 
-    async function autoDiscoverServer(autoConnect = true) {
-      if (!IN_APP || scanning || state !== "idle") return;
+    async function autoDiscoverServer(autoConnect = true, forceFullScan = false) {
+      if (!IN_APP || state !== "idle") return;
+      if (scanning && !forceFullScan) return;
+      if (scanning && forceFullScan) cancelDiscovery();
+
+      const mySeq = ++scanSeq;
+      const myCtrl = new AbortController();
+      scanController = myCtrl;
       scanning = true;
       scanBtn.disabled = true;
-      let discoveredIp = null;
+      let discovered = null;
 
       try {
-        const saved = ipInput.value.trim().replace(/^[a-z]+:\/\//i, "").replace(/[:/].*$/, "");
+        const parsedSaved = parseHostAndPort(ipInput.value);
+        const savedHost = parsedSaved ? parsedSaved.host : "";
+        const savedPort = parsedSaved ? parsedSaved.port : APP_PORT;
 
+        // 1) Descubrimiento instantáneo por UDP Broadcast nativo
         if (window.NexoNative && typeof window.NexoNative.discoverServer === "function") {
           try {
             const udpIp = (window.NexoNative.discoverServer(APP_PORT, 420) || "").trim();
-            if (/^\d+\.\d+\.\d+\.\d+$/.test(udpIp)) discoveredIp = udpIp;
+            if (/^\d+\.\d+\.\d+\.\d+$/.test(udpIp)) discovered = udpIp;
           } catch (e) {}
         }
 
-        if (!discoveredIp && state === "idle") {
-          const quickCandidates = [...new Set([
-            /^\d+\.\d+\.\d+\.\d+$/.test(saved) ? saved : null,
-            "192.168.137.1",
-            "192.168.43.1"
-          ].filter(Boolean))];
-          const quickHit = await scanIpList(quickCandidates, 4, 650);
-          if (quickHit) discoveredIp = quickHit;
+        // 2) Prueba rápida a la última IP guardada y puertas de Hotspot (Windows/Android)
+        if (!discovered && !myCtrl.signal.aborted && state === "idle") {
+          const quickTargets = [];
+          const seen = new Set();
+          const addQuick = (ip, port) => {
+            const k = `${ip}:${port}`;
+            if (ip && !seen.has(k)) {
+              seen.add(k);
+              quickTargets.push({ ip, port });
+            }
+          };
+          if (/^\d+\.\d+\.\d+\.\d+$/.test(savedHost)) addQuick(savedHost, savedPort);
+          addQuick("192.168.137.1", APP_PORT);
+          addQuick("192.168.43.1", APP_PORT);
+
+          const quickHit = await scanTargets(quickTargets, 4, 650, myCtrl.signal);
+          if (quickHit) discovered = quickHit;
         }
 
-        if (!discoveredIp && state === "idle") {
+        // Si había IP guardada y falló por un micro-corte, reintenta rápido 2 veces antes de barrer toda la subred
+        if (!discovered && !myCtrl.signal.aborted && state === "idle" && !forceFullScan && savedHost && failedQuickRetries < 2) {
+          failedQuickRetries++;
+          statusText.textContent = `Esperando a ${savedHost} (reintento rápido)...`;
+          return;
+        }
+
+        // 3) Escaneo dirigido: primero la subred real del teléfono (y solo fallback amplio si se pulsó 🔍 o no hubo subred)
+        if (!discovered && !myCtrl.signal.aborted && state === "idle") {
+          failedQuickRetries = 0;
           const phonePrefixes = await getPhoneSubnetPrefixes();
-          const savedPrefix = saved.match(/^(\d+\.\d+\.\d+)\./)?.[1];
-          const prefixes = [...new Set([
-            ...phonePrefixes,
-            savedPrefix,
-            "192.168.1",
-            "192.168.0",
-            "192.168.18",
-            "192.168.100",
-            "192.168.137",
-            "192.168.43",
-            "192.168.31",
-            "192.168.68",
-            "10.0.0"
-          ].filter(Boolean))];
+          const savedPrefix = savedHost.match(/^(\d+\.\d+\.\d+)\./)?.[1];
+
+          const fallbackPrefixes = (forceFullScan || phonePrefixes.length === 0)
+            ? ["192.168.1", "192.168.0", "192.168.18", "192.168.100", "192.168.50", "192.168.68", "192.168.31", "192.168.2", "10.0.0"]
+            : [];
+
+          const prefixes = [...new Set([...phonePrefixes, savedPrefix, ...fallbackPrefixes].filter(Boolean))];
 
           for (const prefix of prefixes) {
-            if (state !== "idle" || discoveredIp) break;
-            statusText.textContent = `Buscando laptop en ${prefix}.x...`;
-            const ips = [];
-            for (let i = 1; i < 255; i++) ips.push(`${prefix}.${i}`);
-            const found = await scanIpList(ips, 16, 650);
+            if (state !== "idle" || discovered || myCtrl.signal.aborted) break;
+            statusText.textContent = `Buscando PC en ${prefix}.x...`;
+            const targets = [];
+            for (let i = 1; i < 255; i++) targets.push({ ip: `${prefix}.${i}`, port: APP_PORT });
+            const found = await scanTargets(targets, 24, 500, myCtrl.signal);
             if (found) {
-              discoveredIp = found;
+              discovered = found;
               break;
             }
           }
         }
 
-        if (discoveredIp) {
-          ipInput.value = discoveredIp;
-          try { localStorage.setItem("serverIp", discoveredIp); } catch (e) {}
-          statusText.textContent = `Laptop detectada en ${discoveredIp}. Conectando...`;
+        if (myCtrl.signal.aborted || mySeq !== scanSeq) return;
+
+        if (discovered) {
+          failedQuickRetries = 0;
+          ipInput.value = discovered;
+          try { localStorage.setItem("serverIp", discovered); } catch (e) {}
+          statusText.textContent = `PC detectada en ${discovered}. Conectando...`;
         } else if (state === "idle") {
-          statusText.textContent = "Esperando a tu laptop en la red (o escribe la IP)...";
+          statusText.textContent = "Esperando a tu PC en la red (o escribe la IP)...";
         }
       } finally {
-        scanning = false;
-        scanBtn.disabled = state !== "idle";
+        if (scanController === myCtrl) scanController = null;
+        if (mySeq === scanSeq) {
+          scanning = false;
+          scanBtn.disabled = state !== "idle";
+        }
       }
 
-      if (discoveredIp && autoConnect && state === "idle") {
+      if (discovered && autoConnect && state === "idle" && mySeq === scanSeq) {
         startConnection();
       }
     }
 
     scanBtn.addEventListener("click", () => {
       manualDisconnect = false;
-      autoDiscoverServer(true);
+      failedQuickRetries = 99;
+      autoDiscoverServer(true, true);
     });
+
+    function sendSpeakerState() {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "speaker_state", enabled: speakerEnabled }));
+      }
+    }
+
+    function sendClientConfig() {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({
+          type: "client_config",
+          mic_rate: audioCtx ? audioCtx.sampleRate : 48000,
+          speaker_enabled: speakerEnabled
+        }));
+      }
+    }
 
     toggleSpeakerBtn.addEventListener("click", () => {
       speakerEnabled = !speakerEnabled;
       toggleSpeakerBtn.textContent = speakerEnabled ? "🔊 Altavoz: ON" : "🔇 Altavoz: OFF";
       toggleSpeakerBtn.classList.toggle("off", !speakerEnabled);
       if (node) node.port.postMessage({ type: "flush" });
+      sendSpeakerState();
+      if (state === "connected") statusText.textContent = connectedText();
     });
+
+    function detachMicrophone() {
+      if (micSource) {
+        try { micSource.disconnect(); } catch (e) {}
+        micSource = null;
+      }
+      if (micStream) {
+        micStream.getTracks().forEach((t) => t.stop());
+        micStream = null;
+      }
+    }
 
     toggleMicBtn.addEventListener("click", () => {
       micEnabled = !micEnabled;
       toggleMicBtn.textContent = micEnabled ? "🎙️ Micrófono: ON" : "🚫 Micrófono: OFF";
       toggleMicBtn.classList.toggle("off", !micEnabled);
       if (node) node.port.postMessage({ type: "mic", enabled: micEnabled });
-      if (micEnabled && state === "connected" && !micStream) {
+      if (!micEnabled) {
+        // Libera el hardware del micrófono (apaga indicador verde y recupera estéreo A2DP en Bluetooth)
+        micIssue = "";
+        detachMicrophone();
+      } else if (state === "connected" && !micStream) {
         micIssue = "";
         attachMicrophone();
       }
@@ -642,6 +757,9 @@
     });
 
     const connectedText = () => {
+      if (speakerEnabled && audioCtx && audioCtx.state === "suspended") {
+        return "🔇 Toca cualquier parte de la pantalla para activar el sonido";
+      }
       if (!serverInfo.loopback_active) {
         return "⚠️ PC sin salida de audio activa (revisa altavoces en Windows)";
       }
@@ -668,7 +786,6 @@
       try {
         return await navigator.mediaDevices.getUserMedia({ audio: micConstraints() });
       } catch (err) {
-        // Respaldo si el dispositivo rechaza alguna constraint (ej. channelCount o autoGainControl)
         if (err && (err.name === "OverconstrainedError" || err.name === "TypeError")) {
           return await navigator.mediaDevices.getUserMedia({ audio: true });
         }
@@ -685,7 +802,7 @@
       }
       try {
         const stream = await requestMicStream();
-        if (state === "idle" || !audioCtx || !node) {
+        if (state === "idle" || !micEnabled || !audioCtx || !node) {
           stream.getTracks().forEach((t) => t.stop());
           return;
         }
@@ -695,6 +812,7 @@
         micSource.connect(node);
         node.port.postMessage({ type: "mic", enabled: micEnabled });
         if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+        sendClientConfig();
         if (state === "connected") statusText.textContent = connectedText();
       } catch (err) {
         console.warn("Error accediendo al micrófono:", err);
@@ -709,14 +827,13 @@
       if (switchingMic) return;
       echoCancel = !echoCancel;
       renderEcho();
-      if (state !== "connected" || !micStream) return;
+      if (state !== "connected" || !micEnabled || !micStream) return;
 
       switchingMic = true;
       try {
         const next = await requestMicStream();
-        if (state !== "connected") { next.getTracks().forEach((t) => t.stop()); return; }
-        if (micSource) micSource.disconnect();
-        micStream.getTracks().forEach((t) => t.stop());
+        if (state !== "connected" || !micEnabled) { next.getTracks().forEach((t) => t.stop()); return; }
+        detachMicrophone();
         micStream = next;
         micSource = audioCtx.createMediaStreamSource(micStream);
         micSource.connect(node);
@@ -733,6 +850,7 @@
     connectBtn.addEventListener("click", () => {
       if (state === "idle") {
         manualDisconnect = false;
+        cancelDiscovery();
         startConnection();
       } else if (state === "connected") {
         manualDisconnect = true;
@@ -755,13 +873,17 @@
         acquireWakeLock();
         if (audioCtx && audioCtx.state !== "running") audioCtx.resume().catch(() => {});
       } else if (IN_APP && state === "idle" && !manualDisconnect) {
-        autoDiscoverServer(true);
+        autoDiscoverServer(true, false);
       }
     });
 
     function stopConnection(msg) {
       state = "idle";
       micIssue = "";
+      if (connectTimer) {
+        clearTimeout(connectTimer);
+        connectTimer = null;
+      }
       if (ws) {
         const s = ws;
         ws = null;
@@ -773,15 +895,9 @@
         try { node.disconnect(); } catch (e) {}
         node = null;
       }
-      if (micSource) {
-        try { micSource.disconnect(); } catch (e) {}
-        micSource = null;
-      }
-      if (micStream) {
-        micStream.getTracks().forEach((t) => t.stop());
-        micStream = null;
-      }
+      detachMicrophone();
       if (audioCtx) {
+        audioCtx.onstatechange = null;
         audioCtx.close().catch(() => {});
         audioCtx = null;
       }
@@ -789,37 +905,44 @@
         wakeLock.release().catch(() => {});
         wakeLock = null;
       }
-      setUI("idle", msg || "Listo para conectar a tu Laptop");
+      setUI("idle", msg || "Listo para conectar a tu PC");
     }
 
     function serverHost() {
-      const v = ipInput.value.trim().replace(/^[a-z]+:\/\//i, "").replace(/[:/].*$/, "");
-      if (!/^[\w.-]+$/.test(v)) return "";
-      try { localStorage.setItem("serverIp", v); } catch (e) {}
-      return `${v}:${APP_PORT}`;
+      const parsed = parseHostAndPort(ipInput.value);
+      if (!parsed) return "";
+      const stored = parsed.customPort ? `${parsed.host}:${parsed.port}` : parsed.host;
+      try { localStorage.setItem("serverIp", stored); } catch (e) {}
+      return `${parsed.host}:${parsed.port}`;
     }
 
     async function startConnection() {
       if (state !== "idle") return;
+      cancelDiscovery();
+
       if (IN_APP && !serverHost()) {
-        statusText.textContent = "Buscando IP de tu laptop automáticamente...";
-        await autoDiscoverServer(true);
+        statusText.textContent = "Buscando IP de tu PC automáticamente...";
+        await autoDiscoverServer(true, false);
         return;
       }
       state = "connecting";
       micIssue = "";
-      setUI("connecting", "Conectando con la laptop...");
+      setUI("connecting", "Conectando con tu PC...");
 
       try {
         const Ctx = window.AudioContext || window.webkitAudioContext;
-        // "balanced" evita cortes de hardware en celulares Android con buffers muy ajustados
         audioCtx = new Ctx({ latencyHint: "balanced" });
+        audioCtx.onstatechange = () => {
+          if (state === "connected") statusText.textContent = connectedText();
+        };
         audioCtx.resume().catch(() => {});
 
         const blobUrl = URL.createObjectURL(
           new Blob([document.getElementById("relay-worklet").textContent], { type: "application/javascript" })
         );
         try { await audioCtx.audioWorklet.addModule(blobUrl); } finally { URL.revokeObjectURL(blobUrl); }
+
+        if (state !== "connecting") return;
 
         node = new AudioWorkletNode(audioCtx, "relay", {
           numberOfInputs: 1,
@@ -848,10 +971,15 @@
       ws = sock;
 
       sock.onopen = () => {
+        if (connectTimer) {
+          clearTimeout(connectTimer);
+          connectTimer = null;
+        }
         state = "connected";
+        failedQuickRetries = 0;
         if (audioCtx && audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
         setUI("connected", connectedText());
-        sock.send(JSON.stringify({ type: "client_config", mic_rate: audioCtx ? audioCtx.sampleRate : 48000 }));
+        sendClientConfig();
       };
       sock.onmessage = onSocketMessage;
 
@@ -861,13 +989,14 @@
         stopConnection(
           e && e.reason === "replaced" ? "Otro dispositivo tomó la sesión"
             : wasConnected ? "Conexión perdida. Reintentando..."
-            : "No se pudo conectar: buscando laptop en la red..."
+            : "No se pudo conectar: buscando PC en la red..."
         );
       };
       sock.onclose = dropped;
       sock.onerror = dropped;
 
-      setTimeout(() => {
+      if (connectTimer) clearTimeout(connectTimer);
+      connectTimer = setTimeout(() => {
         if (ws === sock && state === "connecting") stopConnection("Tiempo de espera agotado. Reintentando...");
       }, CONNECT_TIMEOUT_MS);
     }
@@ -887,6 +1016,8 @@
           currentBufferMs = bp.targetMs;
           node.port.postMessage({ type: "cfg", rate: msg.pc_rate, channels: msg.pc_channels, ...bp });
           statusText.textContent = connectedText();
+        } else if (msg.type === "pc_pause" && node) {
+          node.port.postMessage({ type: "pc_pause" });
         }
         return;
       }
@@ -914,7 +1045,7 @@
     if (IN_APP) {
       const triggerAuto = () => {
         if (state === "idle" && !scanning && !manualDisconnect && document.activeElement !== ipInput) {
-          autoDiscoverServer(true);
+          autoDiscoverServer(true, false);
         }
       };
       if (document.readyState === "loading") {

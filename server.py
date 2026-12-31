@@ -6,6 +6,7 @@ import queue
 import socket
 import ssl
 import sys
+import tempfile
 import threading
 import time
 from array import array
@@ -28,51 +29,140 @@ APP_DIR = os.path.dirname(sys.executable) if FROZEN else BASE_DIR
 RES_DIR = getattr(sys, "_MEIPASS", BASE_DIR)
 
 VBCABLE_KEYWORDS = ("cable input", "vb-audio", "voicemeeter input", "voice meeter input")
+HOTSPOT_HOST_IPS = {"192.168.137.1", "192.168.43.1"}
 
-mic_queue = queue.Queue(maxsize=40)
+mic_queue = queue.Queue(maxsize=10)
 main_loop = None
 active_ws = None
 pc_queue = None
 
 
-def _ip_priority(ip_str: str) -> int:
-    """Prioriza IPs LAN domésticas/hotspot reales sobre adaptadores VPN/virtuales."""
-    if ip_str.startswith("192.168."):
-        return 0
-    if ip_str.startswith("10."):
-        return 1
+def get_cert_dir() -> str:
+    """Devuelve una carpeta con permisos de escritura para cert.pem y key.pem."""
+    if FROZEN:
+        base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+        if base:
+            path = os.path.join(base, "NexoAudio")
+            try:
+                os.makedirs(path, exist_ok=True)
+                return path
+            except Exception:
+                pass
+    try:
+        test_path = os.path.join(APP_DIR, ".nexo_write_test")
+        with open(test_path, "wb"):
+            pass
+        os.remove(test_path)
+        return APP_DIR
+    except Exception:
+        path = os.path.join(tempfile.gettempdir(), "NexoAudio")
+        os.makedirs(path, exist_ok=True)
+        return path
+
+
+def _is_valid_lan_ip(ip_str: str) -> bool:
+    if not ip_str:
+        return False
+    try:
+        ip_obj = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    if ip_obj.version != 4 or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_unspecified:
+        return False
+    return True
+
+
+def _is_rfc1918(ip_str: str) -> bool:
+    if ip_str.startswith("192.168.") or ip_str.startswith("10."):
+        return True
     if ip_str.startswith("172."):
         try:
             second = int(ip_str.split(".")[1])
-            if 16 <= second <= 31:
-                return 2
+            return 16 <= second <= 31
         except Exception:
-            pass
-    return 3
+            return False
+    return False
+
+
+def _is_likely_virtual_ip(ip_str: str) -> bool:
+    """Detecta IPs típicas de adaptadores locales virtuales (VirtualBox, VMware, WSL, Docker, Hyper-V)."""
+    if ip_str in HOTSPOT_HOST_IPS:
+        return False
+    if ip_str.startswith("192.168.56."):
+        return True
+    # En una LAN doméstica el router usa .1; si Windows tiene .1 suele ser adaptador virtual
+    if ip_str.endswith(".1"):
+        return True
+    return False
+
+
+def _probe_route_ip(target_ip: str):
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect((target_ip, 80))
+            ip = s.getsockname()[0]
+        finally:
+            s.close()
+        return ip if _is_valid_lan_ip(ip) else None
+    except Exception:
+        return None
 
 
 def get_all_local_ips():
-    """Devuelve todas las direcciones IPv4 privadas activas de la PC ordenadas por prioridad LAN."""
-    ips = []
-    for target in (("192.168.1.1", 80), ("192.168.0.1", 80), ("192.168.137.1", 80), ("192.168.43.1", 80), ("8.8.8.8", 80)):
-        try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.connect(target)
-            ip = s.getsockname()[0]
-            s.close()
-            if ip and not ip.startswith("127.") and not ip.startswith("169.254.") and ip not in ips:
-                ips.append(ip)
-        except Exception:
-            pass
+    """Devuelve todas las IPv4 locales activas priorizando la ruta LAN real (Ethernet/Wi-Fi)."""
+    default_route_ip = _probe_route_ip("8.8.8.8") or _probe_route_ip("1.1.1.1")
+
+    discovered = []
+    for candidate in [
+        default_route_ip,
+        _probe_route_ip("192.168.1.1"),
+        _probe_route_ip("192.168.0.1"),
+        _probe_route_ip("10.0.0.1"),
+        _probe_route_ip("192.168.137.1"),
+        _probe_route_ip("192.168.43.1"),
+    ]:
+        if candidate and _is_valid_lan_ip(candidate) and candidate not in discovered:
+            discovered.append(candidate)
+
     try:
         _, _, host_ips = socket.gethostbyname_ex(socket.gethostname())
         for ip in host_ips:
-            if ip and not ip.startswith("127.") and not ip.startswith("169.254.") and ip not in ips:
-                ips.append(ip)
+            if _is_valid_lan_ip(ip) and ip not in discovered:
+                discovered.append(ip)
     except Exception:
         pass
-    ips.sort(key=_ip_priority)
-    return ips or ["127.0.0.1"]
+
+    def sort_key(ip_str: str):
+        rfc1918 = _is_rfc1918(ip_str)
+        virtual = _is_likely_virtual_ip(ip_str)
+        hotspot = ip_str in HOTSPOT_HOST_IPS
+
+        if ip_str == default_route_ip and rfc1918 and not virtual:
+            tier = 0
+        elif rfc1918 and not virtual and not hotspot:
+            tier = 1
+        elif hotspot:
+            tier = 2
+        elif ip_str == default_route_ip:
+            tier = 3
+        elif rfc1918:
+            tier = 4
+        else:
+            tier = 5
+
+        if ip_str.startswith("192.168."):
+            sub = 0
+        elif ip_str.startswith("10."):
+            sub = 1
+        elif rfc1918:
+            sub = 2
+        else:
+            sub = 3
+        return (tier, sub, discovered.index(ip_str))
+
+    discovered.sort(key=sort_key)
+    return discovered or ["127.0.0.1"]
 
 
 def get_local_ip():
@@ -93,7 +183,7 @@ class UdpDiscoveryProtocol(asyncio.DatagramProtocol):
                 pass
 
 
-def _cert_matches_ip(cert_path: str, local_ip: str) -> bool:
+def _cert_matches_ips(cert_path: str, expected_ips) -> bool:
     try:
         with open(cert_path, "rb") as f:
             cert = x509.load_pem_x509_certificate(f.read())
@@ -101,18 +191,28 @@ def _cert_matches_ip(cert_path: str, local_ip: str) -> bool:
         not_after = getattr(cert, "not_valid_after_utc", None) or cert.not_valid_after.replace(tzinfo=timezone.utc)
         if not_after <= now:
             return False
-        target_ip = ipaddress.ip_address(local_ip)
         san = cert.extensions.get_extension_for_oid(ExtensionOID.SUBJECT_ALTERNATIVE_NAME).value
-        return target_ip in san.get_values_for_type(x509.IPAddress)
+        cert_ips = set(san.get_values_for_type(x509.IPAddress))
+        for ip_str in expected_ips:
+            try:
+                if ipaddress.ip_address(ip_str) not in cert_ips:
+                    return False
+            except ValueError:
+                pass
+        return True
     except Exception:
         return False
 
 
-def ensure_ssl_certs(local_ip, cert_path=os.path.join(APP_DIR, "cert.pem"), key_path=os.path.join(APP_DIR, "key.pem")):
-    if os.path.exists(cert_path) and os.path.exists(key_path) and _cert_matches_ip(cert_path, local_ip):
+def ensure_ssl_certs(all_ips):
+    cert_dir = get_cert_dir()
+    cert_path = os.path.join(cert_dir, "cert.pem")
+    key_path = os.path.join(cert_dir, "key.pem")
+
+    if os.path.exists(cert_path) and os.path.exists(key_path) and _cert_matches_ips(cert_path, all_ips):
         return cert_path, key_path
 
-    print(f"[*] Generando certificado HTTPS local para {local_ip}...")
+    print(f"[*] Generando certificado HTTPS local para {', '.join(all_ips)}...")
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "NexoAudio")])
     now = datetime.now(timezone.utc)
@@ -122,7 +222,7 @@ def ensure_ssl_certs(local_ip, cert_path=os.path.join(APP_DIR, "cert.pem"), key_
         x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
     ]
     seen_ips = {ipaddress.ip_address("127.0.0.1")}
-    for ip_str in [local_ip] + get_all_local_ips():
+    for ip_str in all_ips:
         try:
             ip_obj = ipaddress.ip_address(ip_str)
             if ip_obj not in seen_ips:
@@ -163,7 +263,7 @@ def is_vbcable_name(name: str) -> bool:
 
 
 def find_vbcable_devices(p: pyaudio.PyAudio):
-    """Lista salidas VB-Cable priorizando WASAPI > DirectSound > MME."""
+    """Lista salidas VB-Cable priorizando WASAPI > DirectSound > MME y 'CABLE Input' exacto."""
     api_order = {}
     for rank, api_type in enumerate((pyaudio.paWASAPI, pyaudio.paDirectSound, pyaudio.paMME)):
         try:
@@ -182,7 +282,12 @@ def find_vbcable_devices(p: pyaudio.PyAudio):
         if any(k in name for k in VBCABLE_KEYWORDS):
             found.append(dev)
 
-    found.sort(key=lambda d: api_order.get(d.get("hostApi"), 99))
+    def dev_rank(d):
+        name = d.get("name", "").lower()
+        exact = 0 if "cable input" in name else 1
+        return (api_order.get(d.get("hostApi"), 99), exact)
+
+    found.sort(key=dev_rank)
     return found
 
 
@@ -213,8 +318,13 @@ def broadcast_pc_audio(data: bytes):
 def float32_to_int16(raw_bytes: bytes) -> array:
     floats = array("f")
     floats.frombytes(raw_bytes[: len(raw_bytes) & ~3])
-    out = array("h", (max(-32768, min(32767, int(v * 32767.0))) for v in floats))
-    return out
+    return array(
+        "h",
+        (
+            32767 if v >= 1.0 else (-32768 if v <= -1.0 else (int(v * 32767.0) if v == v else 0))
+            for v in floats
+        ),
+    )
 
 
 def int16_to_float32_bytes(samples: array) -> bytes:
@@ -223,7 +333,7 @@ def int16_to_float32_bytes(samples: array) -> bytes:
 
 
 def normalize_pc_audio(raw_bytes: bytes, fmt: int, channels: int, decim: int) -> bytes:
-    """Convierte audio capturado de la PC a Int16 estéreo y reduce 96k/192k para no saturar el Wi-Fi."""
+    """Convierte audio capturado de la PC a Int16 estéreo y reduce 96k/192k con filtro promedio."""
     if fmt == pyaudio.paInt16 and channels == 2 and decim == 1:
         return raw_bytes
 
@@ -247,6 +357,7 @@ def normalize_pc_audio(raw_bytes: bytes, fmt: int, channels: int, decim: int) ->
         frames = total // channels
         stereo = array("h", [0]) * (frames * 2)
         has_side = channels >= 8
+        scale = 0.45 if has_side else 0.58
         for i in range(frames):
             o = i * channels
             c = samples[o + 2] * 0.7071
@@ -255,11 +366,17 @@ def normalize_pc_audio(raw_bytes: bytes, fmt: int, channels: int, decim: int) ->
             if has_side:
                 l_val += samples[o + 6] * 0.7071
                 r_val += samples[o + 7] * 0.7071
-                scale = 0.45
-            else:
-                scale = 0.58
             stereo[i * 2] = max(-32768, min(32767, int(l_val * scale)))
             stereo[i * 2 + 1] = max(-32768, min(32767, int(r_val * scale)))
+    elif channels == 4:
+        frames = total // 4
+        stereo = array("h", [0]) * (frames * 2)
+        for i in range(frames):
+            o = i * 4
+            l_val = (samples[o] + samples[o + 2] * 0.7071) * 0.65
+            r_val = (samples[o + 1] + samples[o + 3] * 0.7071) * 0.65
+            stereo[i * 2] = max(-32768, min(32767, int(l_val)))
+            stereo[i * 2 + 1] = max(-32768, min(32767, int(r_val)))
     else:
         frames = total // channels
         stereo = array("h", [0]) * (frames * 2)
@@ -268,14 +385,24 @@ def normalize_pc_audio(raw_bytes: bytes, fmt: int, channels: int, decim: int) ->
             stereo[i * 2] = samples[o]
             stereo[i * 2 + 1] = samples[o + 1]
 
-    if decim > 1:
-        step = 2 * decim
-        l_ch = stereo[0::step]
-        r_ch = stereo[1::step]
-        n_out = min(len(l_ch), len(r_ch))
+    if decim == 2:
+        frames = len(stereo) // 2
+        n_out = frames // 2
         reduced = array("h", [0]) * (n_out * 2)
-        reduced[0::2] = l_ch[:n_out]
-        reduced[1::2] = r_ch[:n_out]
+        for i in range(n_out):
+            idx = i * 4
+            reduced[i * 2] = (stereo[idx] + stereo[idx + 2]) >> 1
+            reduced[i * 2 + 1] = (stereo[idx + 1] + stereo[idx + 3]) >> 1
+        return reduced.tobytes()
+
+    if decim == 4:
+        frames = len(stereo) // 2
+        n_out = frames // 4
+        reduced = array("h", [0]) * (n_out * 2)
+        for i in range(n_out):
+            idx = i * 8
+            reduced[i * 2] = (stereo[idx] + stereo[idx + 2] + stereo[idx + 4] + stereo[idx + 6]) >> 2
+            reduced[i * 2 + 1] = (stereo[idx + 1] + stereo[idx + 3] + stereo[idx + 5] + stereo[idx + 7]) >> 2
         return reduced.tobytes()
 
     return stereo.tobytes()
@@ -287,6 +414,7 @@ class AudioEngine:
         self.loopback_stream = None
         self.mic_stream = None
         self._mic_lock = threading.Lock()
+        self._loopback_lock = threading.Lock()
         self._worker_started = False
 
         # Estado de captura de PC
@@ -313,11 +441,21 @@ class AudioEngine:
         self._seen_mic_signal = False
         self._last_mic_reopen = 0.0
 
+    def needs_pc_conversion(self) -> bool:
+        return self.pc_fmt != pyaudio.paInt16 or self.pc_raw_channels != 2 or self.pc_decim != 1
+
+    def set_client_rate(self, rate: int):
+        with self._mic_lock:
+            self.client_rate = rate
+            self.resample_pos = 0.0
+            self.prev_sample = 0
+
     def reset_session_state(self):
-        self.resample_pos = 0.0
-        self.prev_sample = 0
+        with self._mic_lock:
+            self.resample_pos = 0.0
+            self.prev_sample = 0
+            self._seen_mic_signal = False
         self._seen_pc_signal = False
-        self._seen_mic_signal = False
 
     def _compute_decim(self, rate: int):
         """Reduce frecuencias de estudio (96k/192k/88.2k/176.4k) a <=48k para evitar cortes por Wi-Fi."""
@@ -336,13 +474,22 @@ class AudioEngine:
         except Exception as e:
             print(f"[!] No se pudo obtener el altavoz WASAPI predeterminado: {e}")
 
+        non_vb = []
+        vb_only = []
         try:
             for dev in self.p.get_loopback_device_info_generator():
-                if not default_lb or dev["index"] != default_lb["index"]:
-                    candidates.append(dev)
+                if default_lb and dev["index"] == default_lb["index"]:
+                    continue
+                if is_vbcable_name(dev.get("name", "")):
+                    vb_only.append(dev)
+                else:
+                    non_vb.append(dev)
         except Exception:
             pass
-        return candidates
+
+        # Si existe default_lb se prueba primero (si es VB-Cable se alerta al usuario);
+        # como respaldo siempre se priorizan salidas físicas antes que VB-Cable.
+        return candidates + non_vb + vb_only
 
     def _open_loopback_stream(self):
         def loopback_callback(in_data, frame_count, time_info, status):
@@ -390,8 +537,27 @@ class AudioEngine:
                         return True
         return False
 
+    def _reopen_loopback_locked(self) -> bool:
+        if self.loopback_stream is not None:
+            try:
+                if self.loopback_stream.is_active():
+                    self.loopback_stream.stop_stream()
+                self.loopback_stream.close()
+            except Exception:
+                pass
+            self.loopback_stream = None
+        if self.p is None:
+            return False
+        if self._open_loopback_stream():
+            print(
+                f"[*] Loopback reabierto: {self.loopback_dev['name']} "
+                f"({self.pc_raw_rate}Hz -> {self.pc_rate}Hz)"
+            )
+            return True
+        return False
+
     def _open_mic_stream(self):
-        """Abre VB-Cable priorizando WASAPI con su frecuencia y canales nativos (evita errores en otras PCs)."""
+        """Abre VB-Cable priorizando WASAPI con su frecuencia y canales nativos."""
         try:
             wasapi_idx = self.p.get_host_api_info_by_type(pyaudio.paWASAPI)["index"]
         except Exception:
@@ -402,7 +568,6 @@ class AudioEngine:
             max_ch = max(1, int(dev.get("maxOutputChannels", 2)))
             is_wasapi = dev.get("hostApi") == wasapi_idx
 
-            # En WASAPI compartido conviene abrir primero en la frecuencia nativa configurada en Windows
             candidate_rates = list(dict.fromkeys([default_rate, 48000, 44100]))
             candidate_ch = list(dict.fromkeys([c for c in (2, 1, max_ch) if 1 <= c <= max_ch]))
 
@@ -434,7 +599,9 @@ class AudioEngine:
     def start(self):
         self.p = pyaudio.PyAudio()
 
-        if self._open_loopback_stream():
+        with self._loopback_lock:
+            lb_ok = self._open_loopback_stream()
+        if lb_ok:
             fmt_name = "Float32" if self.pc_fmt == pyaudio.paFloat32 else "Int16"
             print(
                 f"[OK] Captura de PC lista (Loopback): {self.loopback_dev['name']} "
@@ -449,10 +616,12 @@ class AudioEngine:
         else:
             print(
                 "[!] ERROR: No se pudo abrir ningún dispositivo de captura WASAPI Loopback.\n"
-                "    Verifica en Windows que tengas un dispositivo de salida de audio activo (altavoces/audífonos)."
+                "    Verifica en Windows que tengas una salida de audio habilitada (altavoces/audífonos/monitor)."
             )
 
-        if self._open_mic_stream():
+        with self._mic_lock:
+            mic_ok = self._open_mic_stream()
+        if mic_ok:
             api = self.p.get_host_api_info_by_index(self.cable_dev["hostApi"])["name"]
             fmt_name = "Float32" if self.mic_fmt == pyaudio.paFloat32 else "Int16"
             print(
@@ -470,26 +639,37 @@ class AudioEngine:
             threading.Thread(target=self._mic_writer_worker, daemon=True).start()
 
     def set_streams_active(self, active: bool):
-        if self.loopback_stream:
-            try:
-                if active and self.loopback_stream.is_stopped():
-                    self.loopback_stream.start_stream()
-                elif not active and self.loopback_stream.is_active():
-                    self.loopback_stream.stop_stream()
-            except Exception as e:
-                print(f"[!] Error cambiando estado de Loopback: {e}")
+        with self._loopback_lock:
+            if active and self.loopback_stream is None:
+                self._reopen_loopback_locked()
+            if self.loopback_stream is not None:
+                try:
+                    if active and self.loopback_stream.is_stopped():
+                        self.loopback_stream.start_stream()
+                    elif not active and self.loopback_stream.is_active():
+                        self.loopback_stream.stop_stream()
+                except Exception as e:
+                    print(f"[!] Error cambiando estado de Loopback: {e} (reintentando...)")
+                    if active and self._reopen_loopback_locked():
+                        try:
+                            self.loopback_stream.start_stream()
+                        except Exception as e2:
+                            print(f"[!] No se pudo reactivar Loopback: {e2}")
 
         with self._mic_lock:
-            if self.mic_stream:
+            if active and self.mic_stream is None:
+                self._try_reopen_mic_stream_locked(force=True)
+            if self.mic_stream is not None:
                 try:
                     if active and self.mic_stream.is_stopped():
                         self.mic_stream.start_stream()
                     elif not active and self.mic_stream.is_active():
                         self.mic_stream.stop_stream()
                 except Exception:
-                    pass
+                    if active:
+                        self._try_reopen_mic_stream_locked(force=True)
 
-    def process_mic_chunk(self, raw_bytes: bytes, in_rate: int) -> bytes:
+    def process_mic_chunk(self, raw_bytes: bytes, in_rate: int, drift_adj: float = 0.0) -> bytes:
         """Adapta el audio mono Int16 del celular a la frecuencia, canales y formato exactos de VB-Cable."""
         out_rate = self.mic_rate
         out_ch = self.mic_channels
@@ -506,10 +686,13 @@ class AudioEngine:
                 self._seen_mic_signal = True
                 print("[OK] Señal de voz recibida desde el celular -> enviando a VB-Cable.")
 
-        if in_rate == out_rate:
+        eff_in_rate = in_rate * (1.0 + drift_adj)
+        if abs(eff_in_rate - out_rate) < 1e-6:
             mono = samples
+            self.resample_pos = 0.0
+            self.prev_sample = samples[-1]
         else:
-            step = in_rate / out_rate
+            step = eff_in_rate / out_rate
             pos = self.resample_pos
             prev = self.prev_sample
             mono = array("h")
@@ -543,9 +726,9 @@ class AudioEngine:
             return int16_to_float32_bytes(final_samples)
         return final_samples.tobytes()
 
-    def _try_reopen_mic_stream_locked(self):
+    def _try_reopen_mic_stream_locked(self, force: bool = False):
         now = time.monotonic()
-        if now - self._last_mic_reopen < 2.0 or self.p is None:
+        if (not force and now - self._last_mic_reopen < 2.0) or self.p is None:
             return
         self._last_mic_reopen = now
         if self.mic_stream:
@@ -558,7 +741,10 @@ class AudioEngine:
         if self._open_mic_stream():
             try:
                 self.mic_stream.start_stream()
-                print(f"[*] Micrófono virtual recuperado: {self.cable_dev['name']} ({self.mic_rate}Hz, {self.mic_channels}ch)")
+                print(
+                    f"[*] Micrófono virtual recuperado: {self.cable_dev['name']} "
+                    f"({self.mic_rate}Hz, {self.mic_channels}ch)"
+                )
             except Exception:
                 pass
 
@@ -568,13 +754,28 @@ class AudioEngine:
             data = mic_queue.get()
             if data is None:
                 break
+
+            # Si hubo una ráfaga de red y se acumularon demasiados paquetes, recorta para mantener latencia baja
+            while mic_queue.qsize() > 6:
+                try:
+                    discarded = mic_queue.get_nowait()
+                    if discarded is None:
+                        return
+                    data = discarded
+                except queue.Empty:
+                    break
+
+            # Compensación suave de clock drift si el celular envía ligeramente más rápido que VB-Cable
+            q_len = mic_queue.qsize()
+            drift_adj = 0.004 if q_len >= 4 else 0.0
+
             with self._mic_lock:
                 if self.mic_stream is None:
                     continue
                 try:
                     if self.mic_stream.is_stopped():
                         self.mic_stream.start_stream()
-                    out = self.process_mic_chunk(data, self.client_rate)
+                    out = self.process_mic_chunk(data, self.client_rate, drift_adj=drift_adj)
                     if out:
                         self.mic_stream.write(out)
                 except Exception as e:
@@ -594,17 +795,20 @@ class AudioEngine:
         return out
 
     def stop(self):
+        drain(mic_queue, queue.Empty)
         try:
             mic_queue.put_nowait(None)
         except queue.Full:
             pass
-        if self.loopback_stream:
-            try:
-                if self.loopback_stream.is_active():
-                    self.loopback_stream.stop_stream()
-                self.loopback_stream.close()
-            except Exception:
-                pass
+        with self._loopback_lock:
+            if self.loopback_stream:
+                try:
+                    if self.loopback_stream.is_active():
+                        self.loopback_stream.stop_stream()
+                    self.loopback_stream.close()
+                except Exception:
+                    pass
+                self.loopback_stream = None
         with self._mic_lock:
             if self.mic_stream:
                 try:
@@ -618,6 +822,7 @@ class AudioEngine:
                 self.p.terminate()
             except Exception:
                 pass
+            self.p = None
 
 
 audio_engine = AudioEngine()
@@ -658,62 +863,94 @@ async def websocket_handler(request):
             except Exception:
                 pass
 
-    q = asyncio.Queue(maxsize=40)
+    q = asyncio.Queue(maxsize=10)
+    speaker_enabled = True
+    sent_pause = True
+    sender_task = None
 
     old, active_ws, pc_queue = active_ws, ws, q
-    if old is not None and not old.closed:
-        print("[*] Nueva conexión: reemplazando la sesión anterior")
-        try:
-            await asyncio.wait_for(old.close(code=WSCloseCode.GOING_AWAY, message=b"replaced"), 2)
-        except Exception:
-            pass
-
-    drain(mic_queue, queue.Empty)
-    audio_engine.client_rate = 48000
-    audio_engine.reset_session_state()
-    audio_engine.set_streams_active(True)
-    print(f"[+] Celular conectado desde {request.remote}")
-
-    await ws.send_str(
-        json.dumps(
-            {
-                "type": "config",
-                "pc_rate": audio_engine.pc_rate,
-                "pc_channels": audio_engine.pc_channels,
-                "mic_rate": audio_engine.mic_rate,
-                "mic_channels": audio_engine.mic_channels,
-                "loopback_active": audio_engine.loopback_stream is not None,
-                "loopback_is_vbcable": audio_engine.loopback_is_vbcable,
-                "vbcable_active": audio_engine.mic_stream is not None,
-            }
-        )
-    )
-    drain(q, asyncio.QueueEmpty)
-
-    async def send_pc_audio_loop():
-        try:
-            while not ws.closed:
-                raw = await q.get()
-                payload = audio_engine.convert_pc_packet(raw)
-                if payload:
-                    await ws.send_bytes(payload)
-        except Exception:
-            pass
-
-    sender_task = asyncio.create_task(send_pc_audio_loop())
-
     try:
+        if old is not None and not old.closed:
+            print("[*] Nueva conexión: reemplazando la sesión anterior")
+            try:
+                await asyncio.wait_for(old.close(code=WSCloseCode.GOING_AWAY, message=b"replaced"), 2)
+            except Exception:
+                pass
+
+        if ws.closed:
+            return ws
+
+        drain(mic_queue, queue.Empty)
+        audio_engine.set_client_rate(48000)
+        audio_engine.reset_session_state()
+        audio_engine.set_streams_active(True)
+        print(f"[+] Celular conectado desde {request.remote}")
+
+        await ws.send_str(
+            json.dumps(
+                {
+                    "type": "config",
+                    "pc_rate": audio_engine.pc_rate,
+                    "pc_channels": audio_engine.pc_channels,
+                    "mic_rate": audio_engine.mic_rate,
+                    "mic_channels": audio_engine.mic_channels,
+                    "loopback_active": audio_engine.loopback_stream is not None,
+                    "loopback_is_vbcable": audio_engine.loopback_is_vbcable,
+                    "vbcable_active": audio_engine.mic_stream is not None,
+                }
+            )
+        )
+        drain(q, asyncio.QueueEmpty)
+
+        async def send_pc_audio_loop():
+            nonlocal sent_pause
+            try:
+                while not ws.closed:
+                    try:
+                        raw = await asyncio.wait_for(q.get(), timeout=0.06)
+                    except asyncio.TimeoutError:
+                        # Avisa al celular que la PC entró en silencio (no es corte de Wi-Fi)
+                        if speaker_enabled and not sent_pause and not ws.closed:
+                            sent_pause = True
+                            await ws.send_str('{"type":"pc_pause"}')
+                        continue
+
+                    if not speaker_enabled:
+                        continue
+
+                    if audio_engine.needs_pc_conversion():
+                        payload = await asyncio.to_thread(audio_engine.convert_pc_packet, raw)
+                    else:
+                        payload = audio_engine.convert_pc_packet(raw)
+
+                    if payload and speaker_enabled and not ws.closed:
+                        sent_pause = False
+                        await ws.send_bytes(payload)
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+
+        sender_task = asyncio.create_task(send_pc_audio_loop())
+
         async for msg in ws:
             if msg.type == WSMsgType.TEXT:
                 try:
                     info = json.loads(msg.data)
-                    if info.get("type") == "client_config":
+                    mtype = info.get("type")
+                    if mtype == "client_config":
                         rate = int(info.get("mic_rate", 48000))
                         if 8000 <= rate <= 192000:
-                            audio_engine.client_rate = rate
-                            audio_engine.resample_pos = 0.0
-                            audio_engine.prev_sample = 0
+                            audio_engine.set_client_rate(rate)
                             print(f"[*] Micrófono del celular a {rate}Hz -> Salida VB-Cable a {audio_engine.mic_rate}Hz")
+                        if "speaker_enabled" in info:
+                            speaker_enabled = bool(info["speaker_enabled"])
+                            sent_pause = True
+                            drain(q, asyncio.QueueEmpty)
+                    elif mtype == "speaker_state":
+                        speaker_enabled = bool(info.get("enabled", True))
+                        sent_pause = True
+                        drain(q, asyncio.QueueEmpty)
                 except Exception:
                     pass
 
@@ -731,7 +968,8 @@ async def websocket_handler(request):
                 except queue.Full:
                     pass
     finally:
-        sender_task.cancel()
+        if sender_task is not None:
+            sender_task.cancel()
         if active_ws is ws:
             active_ws, pc_queue = None, None
             audio_engine.set_streams_active(False)
@@ -749,9 +987,9 @@ async def main():
     except Exception:
         pass
 
-    local_ip = get_local_ip()
     all_ips = get_all_local_ips()
-    cert_file, key_file = ensure_ssl_certs(local_ip)
+    local_ip = all_ips[0]
+    cert_file, key_file = ensure_ssl_certs(all_ips)
 
     ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ssl_ctx.load_cert_chain(certfile=cert_file, keyfile=key_file)
@@ -764,28 +1002,51 @@ async def main():
 
     runner = web.AppRunner(app)
     await runner.setup()
-    await web.TCPSite(runner, host="0.0.0.0", port=PORT, ssl_context=ssl_ctx).start()
-    await web.TCPSite(runner, host="0.0.0.0", port=HTTP_PORT).start()
+
+    try:
+        await web.TCPSite(runner, host="0.0.0.0", port=PORT, ssl_context=ssl_ctx).start()
+    except OSError as e:
+        await runner.cleanup()
+        raise RuntimeError(
+            f"No se pudo abrir el puerto HTTPS {PORT} ({e}).\n"
+            f"Verifica que no tengas otra ventana de NexoAudio abierta ni otro programa usando el puerto {PORT}."
+        ) from e
+
+    try:
+        await web.TCPSite(runner, host="0.0.0.0", port=HTTP_PORT).start()
+    except OSError as e:
+        await runner.cleanup()
+        raise RuntimeError(
+            f"No se pudo abrir el puerto HTTP {HTTP_PORT} ({e}).\n"
+            f"Cierra cualquier programa que use el puerto {HTTP_PORT} (o revisa si ya tienes otro NexoAudio abierto)."
+        ) from e
 
     udp_transport = None
     try:
         udp_transport, _ = await main_loop.create_datagram_endpoint(
             lambda: UdpDiscoveryProtocol(),
             local_addr=("0.0.0.0", HTTP_PORT),
+            allow_broadcast=True,
         )
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[!] AVISO: No se pudo iniciar el autodescubrimiento UDP ({HTTP_PORT}): {e}")
+        print("    La app aún puede conectarse escaneando la red o escribiendo la IP manualmente.")
 
     audio_engine.start()
 
     url = f"https://{local_ip}:{PORT}"
 
-    print("\n" + "=" * 62)
+    print("\n" + "=" * 64)
     print(" [OK] SERVIDOR NEXOAUDIO ACTIVO Y ESCUCHANDO")
-    print(f" >> URL directa: {url}")
-    print(f" >> App Android -> IP autodetectable o manual: {', '.join(all_ips)}")
+    print(f" >> IP principal detectada: {local_ip}")
+    if len(all_ips) > 1:
+        print(f" >> Otras IPs de esta PC  : {', '.join(all_ips[1:])}")
+    print(f" >> URL directa (navegador): {url}")
+    print(" >> Si usas PC por cable y el celular no conecta:")
+    print("    1) Verifica en Firewall de Windows permitir Redes Privadas y Públicas.")
+    print("    2) Comprueba que el cable y el Wi-Fi estén en el mismo router/red.")
     print(" >> Escanea este código QR con la cámara de tu celular:")
-    print("=" * 62 + "\n")
+    print("=" * 64 + "\n")
 
     qr = qrcode.QRCode(
         version=1,
@@ -819,3 +1080,11 @@ if __name__ == "__main__":
         asyncio.run(main())
     except KeyboardInterrupt:
         print("\n[*] Servidor detenido por el usuario.")
+    except Exception as exc:
+        print(f"\n[ERROR] No se pudo iniciar NexoAudio:\n{exc}\n")
+        if FROZEN:
+            try:
+                input("Presiona Enter para cerrar...")
+            except Exception:
+                pass
+        sys.exit(1)
