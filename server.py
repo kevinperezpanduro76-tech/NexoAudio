@@ -133,6 +133,8 @@ def get_all_local_ips():
     except Exception:
         pass
 
+    order = {ip: idx for idx, ip in enumerate(discovered)}
+
     def sort_key(ip_str: str):
         rfc1918 = _is_rfc1918(ip_str)
         virtual = _is_likely_virtual_ip(ip_str)
@@ -159,7 +161,7 @@ def get_all_local_ips():
             sub = 2
         else:
             sub = 3
-        return (tier, sub, discovered.index(ip_str))
+        return (tier, sub, order[ip_str])
 
     discovered.sort(key=sort_key)
     return discovered or ["127.0.0.1"]
